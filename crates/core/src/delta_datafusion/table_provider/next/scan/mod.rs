@@ -46,7 +46,6 @@ use datafusion::{
     physical_expr::{Partitioning, conjunction, expressions::Column},
     physical_plan::{
         ExecutionPlan, PhysicalExpr,
-        coalesce_partitions::CoalescePartitionsExec,
         empty::EmptyExec,
         metrics::{ExecutionPlanMetricsSet, Gauge, MetricBuilder},
         union::UnionExec,
@@ -782,12 +781,10 @@ async fn get_data_scan_plan(
         file_pruner.as_ref().map(|pruner| pruner.predicate()),
     )
     .await?;
-    let pq_plan = if has_deletion_vectors && pq_plan.properties().partitioning.partition_count() > 1
-    {
-        Arc::new(CoalescePartitionsExec::new(pq_plan)) as Arc<dyn ExecutionPlan>
-    } else {
-        pq_plan
-    };
+    // Deletion vectors are applied per batch by (file id, physical row position), so DV scans
+    // keep the Parquet file groups as parallel partitions. Each file stays whole within one
+    // group; only retained row indexes (MERGE) need a single ordered stream, which
+    // `DeltaScanExec::required_input_distribution` requests.
 
     let transforms = Arc::new(transforms);
     let public_file_ids = Arc::new(public_file_ids);

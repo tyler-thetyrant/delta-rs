@@ -460,15 +460,21 @@ impl ExecutionPlan for DeltaScanExec {
     }
 
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
-        if self.scan_plan.contract.retained_row_index_field().is_some()
-            || self.has_deletion_vectors()
-        {
-            // DeltaScanExec requires one stream to preserve physical row order for retained row
-            // indexes. DV scans also use one stream.
+        if self.scan_plan.contract.retained_row_index_field().is_some() {
+            // Retained row indexes are ordinals over the whole scan, so they need one stream in
+            // physical row order. DV filtering only needs each row's physical position, which
+            // the Parquet reader provides per file, so DV scans can run in parallel.
             InputDistributionRequirements::new(vec![Distribution::SinglePartition])
         } else {
             InputDistributionRequirements::new(vec![Distribution::UnspecifiedDistribution])
         }
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        // DV filtering is a cheap per-batch mask. Without this, EnforceDistribution would put a
+        // round-robin repartition under the scan when pruning leaves few files, which only adds
+        // a shuffle and breaks the DV child topology check.
+        vec![false]
     }
 
     // TODO: setting this will fail certain tests, but why
@@ -514,8 +520,9 @@ impl ExecutionPlan for DeltaScanExec {
         if self.scan_plan.contract.retained_row_index_field().is_some()
             || self.has_deletion_vectors()
         {
-            // A DeltaScanStream stores row ordinals for one execution partition.
-            // DataFusion can split a file across streams after repartitioning.
+            // A DeltaScanStream stores row ordinals for one execution partition, and DV
+            // validation requires whole files. DataFusion's repartitioning can split a file
+            // into byte ranges, so keep the planned file groups.
             return Ok(None);
         }
 
@@ -533,18 +540,11 @@ impl ExecutionPlan for DeltaScanExec {
     ) -> Result<SendableRecordBatchStream> {
         // Normal planning enforces this through EnforceDistribution. Keep this check for
         // callers that build DeltaScanExec directly or replace its child plan.
-        let retains_row_index = self.scan_plan.contract.retained_row_index_field().is_some();
-        let has_deletion_vectors = self.has_deletion_vectors();
-        if retains_row_index || has_deletion_vectors {
+        if self.scan_plan.contract.retained_row_index_field().is_some() {
             let input_partition_count = self.input.properties().partitioning.partition_count();
             if input_partition_count > 1 {
-                if retains_row_index {
-                    return plan_err!(
-                        "DeltaScanExec retained row indexes require a single input partition, got {input_partition_count}"
-                    );
-                }
                 return plan_err!(
-                    "DeltaScanExec sequential deletion vectors require a single input partition, got {input_partition_count}"
+                    "DeltaScanExec retained row indexes require a single input partition, got {input_partition_count}"
                 );
             }
         }
@@ -2074,7 +2074,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_optimized_multi_group_dv_scan_is_concurrently_repeatable() -> TestResult {
+    async fn test_optimized_multi_group_dv_scan_runs_in_parallel_and_is_repeatable() -> TestResult {
         let table = open_fs_path(DV_TABLE_PATH);
         let provider = table.table_provider().await?;
         let config = SessionConfig::new().with_target_partitions(2);
@@ -2177,9 +2177,14 @@ mod tests {
         assert!(
             optimized_scan
                 .input
-                .downcast_ref::<CoalescePartitionsExec>()
+                .downcast_ref::<DataSourceExec>()
                 .is_some(),
-            "fixture must exercise multiple file groups under one coalescing node"
+            "DV scans must keep the parquet file groups instead of coalescing them"
+        );
+        assert_eq!(
+            optimized_scan.properties().partitioning.partition_count(),
+            2,
+            "each file group must stay a separate output partition"
         );
 
         let (first, second) = tokio::join!(
@@ -2197,6 +2202,32 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &first?);
         assert_batches_sorted_eq!(&expected, &second?);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_with_few_files_does_not_get_round_robin_input() -> TestResult {
+        let table = open_fs_path(DV_TABLE_PATH);
+        let session = datafusion::prelude::SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(8),
+        );
+        session.register_table("t", table.table_provider().await?)?;
+        let df = session
+            .sql("select count(letter) from t where letter <> 'zz'")
+            .await?;
+        let plan = df.clone().create_physical_plan().await?;
+        let rendered = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        let scan_start = rendered
+            .find("DeltaScanExec")
+            .expect("plan has DeltaScanExec");
+        let scan_onwards = &rendered[scan_start..];
+        assert!(
+            !scan_onwards.contains("RepartitionExec"),
+            "no repartition expected under DeltaScanExec:\n{rendered}"
+        );
+        df.collect().await?;
         Ok(())
     }
 
