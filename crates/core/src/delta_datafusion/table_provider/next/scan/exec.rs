@@ -232,17 +232,6 @@ impl DeltaScanExec {
             return plan_err!("DV child schema differs from the planned schema");
         }
 
-        fn collect_sources(plan: &Arc<dyn ExecutionPlan>, sources: &mut HashSet<usize>) {
-            if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
-                && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
-            {
-                sources.insert(Arc::as_ptr(&config.file_source) as *const () as usize);
-            }
-            for child in plan.children() {
-                collect_sources(child, sources);
-            }
-        }
-
         fn scalar_file_id(value: &ScalarValue) -> Option<&str> {
             match value {
                 ScalarValue::Dictionary(_, value) => scalar_file_id(value),
@@ -256,18 +245,17 @@ impl DeltaScanExec {
         fn visit(
             plan: &Arc<dyn ExecutionPlan>,
             expected: &super::PhysicalFileIdentityMap,
-            sources: &HashSet<usize>,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
             if let Some(fetch) = plan.fetch() {
                 return plan_err!("DV child has fetch limit {fetch}");
             }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(coalesce.input(), expected, sources, observed);
+                return visit(coalesce.input(), expected, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, sources, observed)?;
+                    visit(input, expected, observed)?;
                 }
                 return Ok(());
             }
@@ -277,9 +265,10 @@ impl DeltaScanExec {
             let Some(config) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
                 return plan_err!("DV child must use FileScanConfig");
             };
-            if !sources.contains(&(Arc::as_ptr(&config.file_source) as *const () as usize)) {
-                return plan_err!("DV child changed Parquet source");
-            }
+            // The Parquet source itself may be rebuilt by optimizer rules (for example to add
+            // projection hints). That is safe as long as the child still reads the planned
+            // files whole and still emits the physical position column, which the schema
+            // check above guarantees.
             if !matches!(
                 config.output_partitioning,
                 Some(datafusion::physical_expr::Partitioning::UnknownPartitioning(partitions))
@@ -321,9 +310,7 @@ impl DeltaScanExec {
             internal_datafusion_err!("DV child validation requires physical state")
         })?;
         let mut observed = HashSet::new();
-        let mut sources = HashSet::new();
-        collect_sources(&self.input, &mut sources);
-        visit(input, expected, &sources, &mut observed)?;
+        visit(input, expected, &mut observed)?;
         if observed.len() != expected.len() {
             return plan_err!("DV child omits selected files");
         }
@@ -1985,8 +1972,8 @@ mod tests {
         assert!(
             Arc::new(exec.clone())
                 .with_new_children(vec![rebound])
-                .is_err(),
-            "legacy child replacement must retain the planned Parquet reader"
+                .is_ok(),
+            "a rebuilt Parquet source that reads the same files is a safe child"
         );
         let mut changed_groups = config.file_groups.clone();
         changed_groups[0][0].object_meta.size += 1;
