@@ -1058,10 +1058,13 @@ async fn get_read_plan(
             file_source = file_source.with_metadata_size_hint(hint);
         }
 
+        // Predicates are pushed into Parquet for DV files too: deletion vectors are applied
+        // above the reader by physical row position (the RowNumber virtual column), which
+        // stays correct when the reader skips row groups, pages or rows.
         // TODO(roeap); we might be able to also push selection vectors into the read plan
         // by creating parquet access plans. However we need to make sure this does not
         // interfere with other delta features like row ids.
-        if !has_deletion_vectors && let Some(pred) = predicate {
+        if let Some(pred) = predicate {
             match state.create_physical_expr(pred.clone(), &parquet_predicate_df_schema) {
                 Ok(physical) => match adapter_factory
                     .create(parquet_predicate_schema.clone(), full_read_schema.clone())
